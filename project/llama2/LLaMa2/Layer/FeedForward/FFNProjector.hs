@@ -25,18 +25,36 @@ import qualified LLaMa2.Layer.Attention.QueryHeadProjector.RowScheduler         
 --------------------------------------------------------------------------------
 -- FFN intermediate BRAM address types
 --
--- Slot A [0 .. HiddenDim-1]           : w1 (gate) results
--- Slot B [HiddenDim .. 2*HiddenDim-1] : SiLU(gate)*up product (w2 column input)
--- Slot C [2*HiddenDim .. 2*HiddenDim+ModelDim-1] : w2 (down) results
+-- The main ffnBramAC covers:
+--   Slot A [0 .. HiddenDim-1]                        : w1 (gate) results
+--   Slot C [HiddenDim .. HiddenDim+ModelDim-1]       : w2 (down) results
+--
+-- Slot B (SiLU(gate)*up products, W2 column input) is stored in FFNLanes
+-- separate blockRams (one per bank), each of depth SlotBBankDepth.
+-- This allows FFNLanes elements to be read per cycle during W2 (FPDown).
+--
+-- The xHat BRAM (W1/W3 column input, ModelDimension elements) is likewise
+-- split into FFNLanes banks, each of depth XHatBankDepth, giving FFNLanes
+-- elements per cycle during W1 (FPGate) and W3 (FPUp).
+--
+-- Result: all three phases (W1, W3, W2) process FFNLanes columns per cycle
+-- instead of 1, giving ~FFNLanes× speedup on the FFN bottleneck.
 --------------------------------------------------------------------------------
-type FFNBramDepth = 2 TN.* HiddenDimension TN.+ ModelDimension
+
+-- | Number of parallel BRAM banks / accumulator lanes for all FFN column reads.
+type FFNLanes       = 4
+
+-- | Bank depths (column vector divided across FFNLanes banks).
+-- Requires HiddenDimension and ModelDimension to be divisible by FFNLanes.
+type XHatBankDepth  = ModelDimension  `TN.Div` FFNLanes
+type SlotBBankDepth = HiddenDimension `TN.Div` FFNLanes
+
+-- | Main BRAM covering only slot A (gate results) and slot C (W2 results).
+type FFNBramDepth = HiddenDimension TN.+ ModelDimension
 type FFNBramAddr  = Index FFNBramDepth
 
-ffnSlotBBase :: FFNBramAddr
-ffnSlotBBase = natToNum @HiddenDimension
-
 ffnSlotCBase :: FFNBramAddr
-ffnSlotCBase = natToNum @(2 TN.* HiddenDimension)
+ffnSlotCBase = natToNum @HiddenDimension
 
 --------------------------------------------------------------------------------
 -- FFN Phase FSM
@@ -67,108 +85,24 @@ mkRowReqPulse _cycleCounter fetchReq weightReady effRowIdx = pulse
     pulse            = reqRise .||. (reqValidGated .&&. rowIdxChanged)
 
 --------------------------------------------------------------------------------
--- Inline serial row accumulator
---
--- Mirrors the W2 inline pattern: one element per cycle, BRAM-fed column.
--- Returns (state, fetchReq, rowReset, rowEnable, allDone, idleReady,
---          compCounter, rowDone, serialResult)
--- where serialResult is valid when rowDone fires.
---------------------------------------------------------------------------------
-
-serialRowAccum :: forall dom numRows numCols.
-  ( HiddenClockResetEnable dom
-  , KnownNat numRows
-  , KnownNat numCols
-  , 1 <= numCols
-  )
-  => Signal dom Bool                    -- ^ effInput  (colValid)
-  -> Signal dom Bool                    -- ^ weightValid (rowValid)
-  -> Signal dom Bool                    -- ^ rowDoneIn  (rowDone — fed back from output)
-  -> Signal dom (Index numRows)         -- ^ rowIndex
-  -> Signal dom (RowI8E numCols)        -- ^ weightRow (from DRAM)
-  -> Signal dom FixedPoint              -- ^ colRdData (from BRAM, 1-cycle latency)
-  -> ( Signal dom MultiplierState
-     , Signal dom Bool   -- fetchReq
-     , Signal dom Bool   -- rowReset
-     , Signal dom Bool   -- rowEnable
-     , Signal dom Bool   -- allDone
-     , Signal dom Bool   -- idleReady
-     , Signal dom (Index numCols)  -- compCounter (column element index)
-     , Signal dom Bool             -- rowDone
-     , Signal dom FixedPoint       -- serialResult (valid when rowDone fires)
-     , Signal dom (Index numCols)  -- colPrefetch (pre-fetch address for column BRAM)
-     )
-serialRowAccum effInput weightValid rowDoneIn rowIndex weightRow colRdData =
-  (machState, fetchReq, rowReset, rowEnable, allDone, idleReady,
-   compCounter, rowDone, serialResult, colPrefetch)
-  where
-    (machState, fetchReq, rowReset, rowEnable, allDone, idleReady) =
-      matrixMultiplierStateMachine
-        effInput weightValid (pure True) rowDoneIn rowIndex
-
-    -- Column element counter: reset on MReset, advance on MProcessing
-    compCounter :: Signal dom (Index numCols)
-    compCounter = register 0 nextCompCounter
-
-    nextCompCounter :: Signal dom (Index numCols)
-    nextCompCounter =
-      mux rowReset   (pure 0) $
-      mux rowEnable  (satSucc SatBound <$> compCounter) $
-      compCounter
-
-    -- Pre-fetch address: issued 1 cycle ahead so data arrives on time
-    -- MReset  → 0 (delivers col[0] at first MProcessing)
-    -- MProcess k → k+1 (delivers col[k+1] next cycle)
-    colPrefetch :: Signal dom (Index numCols)
-    colPrefetch =
-      mux rowReset (pure 0) (satSucc SatBound <$> compCounter)
-
-    -- Serial multiply-accumulate
-    mantissaElem :: Signal dom (Signed 8)
-    mantissaElem = (!!) <$> (rowMantissas <$> weightRow) <*> compCounter
-
-    product' :: Signal dom FixedPoint
-    product' = (fromIntegral <$> mantissaElem) * colRdData
-
-    acc :: Signal dom FixedPoint
-    acc = register 0 nextAcc
-
-    nextAcc :: Signal dom FixedPoint
-    nextAcc =
-      mux rowReset (pure 0) $
-      mux (rowEnable .&&. (not <$> rowDoneIn)) (acc + product') $
-      acc
-
-    -- Row done detection: rising edge of lastElemFlag, then registered
-    lastElemFlag :: Signal dom Bool
-    lastElemFlag = (compCounter .==. pure maxBound) .&&. rowEnable
-
-    rowDoneRaw :: Signal dom Bool
-    rowDoneRaw = lastElemFlag .&&. (not <$> register False lastElemFlag)
-
-    rowDone :: Signal dom Bool
-    rowDone = register False rowDoneRaw
-
-    -- Scale by quantisation exponent to produce the dot-product result
-    serialResult :: Signal dom FixedPoint
-    serialResult = scalePow2F <$> (rowExponent <$> weightRow) <*> acc
-
---------------------------------------------------------------------------------
 -- ffnProjector
 --
 -- DRAM-backed FFN with BRAM-backed intermediate storage.
 -- Sequential phases:
 --   FPGate: W1 (gate)   — HiddenDimension rows × ModelDimension cols
---           Column (xHat) read from xHat BRAM, results written to slot A.
+--           Column (xHat) read FFNLanes elements/cycle from xHat banks.
 --   FPUp:   W3 (up)     — HiddenDimension rows × ModelDimension cols
---           Column (xHat) read from xHat BRAM, SiLU(gate)*up to slot B.
+--           Column (xHat) read FFNLanes elements/cycle; SiLU(gate)*up to slot B banks.
 --   FPDown: W2 (down)   — ModelDimension rows × HiddenDimension cols
---           Column (slot B) read from FFN BRAM serially.
+--           Column (slot B) read FFNLanes elements/cycle from slot B banks.
 --           Results written to slot C element-by-element.
 --------------------------------------------------------------------------------
 
 ffnProjector :: forall dom.
-  HiddenClockResetEnable dom
+  ( HiddenClockResetEnable dom
+  , KnownNat XHatBankDepth
+  , KnownNat SlotBBankDepth
+  )
   => Signal dom (Unsigned 32)
   -> Slave.AxiSlaveIn dom
   -> Signal dom (Index NumLayers)
@@ -215,60 +149,79 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
   acceptInput = fpState .==. pure FPIdle .&&. validIn .&&. w1WeightReady
 
   -------------------------------------------------------------------------
-  -- xHat BRAM
-  -- Port A: read (W1 during FPGate, W3 during FPUp)
-  -- Port B: write (xHatWrite from rmsNormSeq, happens before FPGate starts)
+  -- xHat BRAM banks (FFNLanes banks, depth XHatBankDepth each)
   --
-  -- Read address mux: during FPGate use W1 pre-fetch, during FPUp use W3.
-  -- Writes and reads are strictly sequential (RNNormalize ends before FPGate).
+  -- Write: xHatWrite streams element i → bank (i mod FFNLanes) at addr (i div FFNLanes)
+  -- Read:  FFNLanes elements per cycle at shared address xHatBankAddr
+  --        (driven by active phase: W1 during FPGate, W3 during FPUp)
   -------------------------------------------------------------------------
-  xHatBramRdAddr :: Signal dom (Index ModelDimension)
-  xHatBramRdAddr =
-    mux (fpState .==. pure FPGate) w1ColPrefetch $
-    mux (fpState .==. pure FPUp)   w3ColPrefetch $
+  xHatBankAddr :: Signal dom (Index XHatBankDepth)
+  xHatBankAddr =
+    mux (fpState .==. pure FPGate) w1XHatBankAddr $
+    mux (fpState .==. pure FPUp)   w3XHatBankAddr $
     pure 0
 
-  (xHatBramRdData, _) = trueDualPortRam
-    xHatBramRdAddr
-    (pure Nothing)                         -- port A: read-only
-    (maybe 0 fst <$> xHatWrite)            -- port B: dummy read addr
-    xHatWrite                              -- port B: write when Just
+  xHatBankRdData :: Vec FFNLanes (Signal dom FixedPoint)
+  xHatBankRdData = imap (\(k :: Index FFNLanes) _ ->
+      blockRam (repeat 0 :: Vec XHatBankDepth FixedPoint)
+               xHatBankAddr
+               ((\mw -> case mw of
+                   Just (i, v)
+                     | fromEnum i `mod` natToNum @FFNLanes == fromEnum k ->
+                         Just (toEnum (fromEnum i `div` natToNum @FFNLanes), v)
+                   _ -> Nothing) <$> xHatWrite)
+    ) (repeat ())
 
   -------------------------------------------------------------------------
-  -- FFN intermediate BRAM
-  --   Port A: read  (slot A during FPUp, slot B during FPDown, slot C during FPDone)
-  --   Port B: write (slot A during FPGate, slot B during FPUp, slot C during FPDown)
+  -- Slot B BRAM banks (FFNLanes banks, depth SlotBBankDepth each)
+  --
+  -- Write: SiLU(gate[i]) * up[i] during FPUp (w3WriteEnabled)
+  --        element i → bank (i mod FFNLanes) at addr (i div FFNLanes)
+  -- Read:  FFNLanes elements per cycle at address w2SlotBBankAddr during FPDown
+  -------------------------------------------------------------------------
+  slotBBankRdData :: Vec FFNLanes (Signal dom FixedPoint)
+  slotBBankRdData = imap (\(k :: Index FFNLanes) _ ->
+      blockRam (repeat 0 :: Vec SlotBBankDepth FixedPoint)
+               w2SlotBBankAddr
+               (mux w3WriteEnabled
+                  ((\idx silu ->
+                      if fromEnum idx `mod` natToNum @FFNLanes == fromEnum k
+                      then Just (toEnum (fromEnum idx `div` natToNum @FFNLanes), silu)
+                      else Nothing)
+                   <$> w3RowIdxLatch
+                   <*> w3SiluResult)
+                  (pure Nothing))
+    ) (repeat ())
+
+  -------------------------------------------------------------------------
+  -- Main ffnBramAC: slot A (gate results) + slot C (W2 results)
+  --   Port A: read (slot A during FPUp for SiLU; slot C during FPDone)
+  --   Port B: write (slot A by W1; slot C by W2)
   -------------------------------------------------------------------------
   ffnBramRdData :: Signal dom FixedPoint
   ffnBramRdData = fst $ trueDualPortRam
-    ffnBramRdAddr
+    ffnAcBramRdAddr
     (pure Nothing)
-    ffnBramWrAddr
-    ffnBramWriteOp
+    ffnAcBramWrAddr
+    ffnAcBramWriteOp
 
-  ffnBramWriteOp :: Signal dom (Maybe (FFNBramAddr, FixedPoint))
-  ffnBramWriteOp =
+  ffnAcBramRdAddr :: Signal dom FFNBramAddr
+  ffnAcBramRdAddr =
+    mux (fpState .==. pure FPDone)
+      ((ffnSlotCBase +) . fromIntegral <$> ffnCRdAddr)
+    $ fromIntegral <$> w3RowIndex    -- slot A during FPGate/FPUp (gate for SiLU)
+
+  ffnAcBramWriteOp :: Signal dom (Maybe (FFNBramAddr, FixedPoint))
+  ffnAcBramWriteOp =
     mux w1RowDone w1BramWriteOp $
-    mux w3WriteEnabled w3SiluBramWriteOp $
     w2BramWriteOp
 
-  ffnBramWrAddr :: Signal dom FFNBramAddr
-  ffnBramWrAddr = maybe 0 fst <$> ffnBramWriteOp
-
-  -- Read address mux:
-  --   FPDown  → slot B + W2 column counter pre-fetch
-  --   FPDone  → slot C + ffnCRdAddr (caller reads W2 results for residual)
-  --   Other   → slot A + w3RowIndex (FPGate/FPUp: reads gate for SiLU)
-  ffnBramRdAddr :: Signal dom FFNBramAddr
-  ffnBramRdAddr =
-    mux (fpState .==. pure FPDown)
-      ((ffnSlotBBase +) . fromIntegral <$> w2BramPrefetch)
-    $ mux (fpState .==. pure FPDone)
-      ((ffnSlotCBase +) . fromIntegral <$> ffnCRdAddr)
-    $ fromIntegral <$> w3RowIndex
+  ffnAcBramWrAddr :: Signal dom FFNBramAddr
+  ffnAcBramWrAddr = maybe 0 fst <$> ffnAcBramWriteOp
 
   -------------------------------------------------------------------------
   -- W1 (Gate) Phase — HiddenDimension rows × ModelDimension cols
+  -- FFNLanes columns processed per cycle from xHat banks.
   -------------------------------------------------------------------------
   w1RowIndex :: Signal dom (Index HiddenDimension)
   w1RowIndex = register 0 (RS.rsNextRowIndex w1RS)
@@ -314,14 +267,52 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
     .&&. (not <$> w1OutputValid)
     .&&. (not <$> w1JustConsumed)
 
-  -- Serial inline computation for W1
-  (_w1MachState, w1FetchReq, _w1RowReset, _w1RowEnable, w1AllDone, _w1IdleReady,
-   _w1CompCounter, w1RowDone, w1SerialResult, w1ColPrefetch) =
-    serialRowAccum @dom @HiddenDimension @ModelDimension
-      w1EffInput w1WeightValid w1RowDone
-      w1RowIndex (LOADER.dramRowOut w1Lo) xHatBramRdData
+  -- FSM (same interface as before; rowDone fed back for state transitions)
+  (_w1MachState :: Signal dom MultiplierState, w1FetchReq, w1RowReset, w1RowEnable, w1AllDone, _w1IdleReady) =
+    matrixMultiplierStateMachine
+      w1EffInput w1WeightValid (pure True) w1RowDone w1RowIndex
 
-  -- Write each completed W1 row result to FFN BRAM slot A.
+  -- Bank counter: Index XHatBankDepth (0 .. ModelDimension/FFNLanes - 1)
+  w1BankCtr :: Signal dom (Index XHatBankDepth)
+  w1BankCtr = register 0 $
+    mux w1RowReset  (pure 0) $
+    mux w1RowEnable (satSucc SatBound <$> w1BankCtr) $
+    w1BankCtr
+
+  -- Pre-fetch address: issued 1 cycle ahead so bank data arrives on time
+  w1XHatBankAddr :: Signal dom (Index XHatBankDepth)
+  w1XHatBankAddr = mux w1RowReset (pure 0) (satSucc SatBound <$> w1BankCtr)
+
+  -- FFNLanes-wide lane products: lane l reads mantissa[ctr*FFNLanes+l] * xHat[bank l]
+  w1LaneSum :: Signal dom FixedPoint
+  w1LaneSum = foldl1 (liftA2 (+)) $
+    imap (\(lane :: Index FFNLanes) _ ->
+        (fromIntegral <$>
+          ((\row ctr -> rowMantissas row !!
+              (toEnum (fromEnum ctr * natToNum @FFNLanes + fromEnum lane) :: Index ModelDimension))
+           <$> (LOADER.dramRowOut w1Lo) <*> w1BankCtr))
+        * (xHatBankRdData !! lane)
+      ) (repeat ())
+
+  w1Acc :: Signal dom FixedPoint
+  w1Acc = register 0 $
+    mux w1RowReset (pure 0) $
+    mux (w1RowEnable .&&. (not <$> w1RowDone)) (w1Acc + w1LaneSum) $
+    w1Acc
+
+  w1LastElemFlag :: Signal dom Bool
+  w1LastElemFlag = (w1BankCtr .==. pure maxBound) .&&. w1RowEnable
+
+  w1RowDoneRaw :: Signal dom Bool
+  w1RowDoneRaw = w1LastElemFlag .&&. (not <$> register False w1LastElemFlag)
+
+  w1RowDone :: Signal dom Bool
+  w1RowDone = register False w1RowDoneRaw
+
+  w1SerialResult :: Signal dom FixedPoint
+  w1SerialResult = scalePow2F <$> (rowExponent <$> LOADER.dramRowOut w1Lo) <*> w1Acc
+
+  -- Write each completed W1 row result to ffnBramAC slot A.
   w1BramWriteOp :: Signal dom (Maybe (FFNBramAddr, FixedPoint))
   w1BramWriteOp = mux w1RowDone
     (Just <$> ((,) <$> (fromIntegral <$> w1RowIndex) <*> w1SerialResult))
@@ -329,6 +320,7 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
 
   -------------------------------------------------------------------------
   -- W3 (Up) Phase — HiddenDimension rows × ModelDimension cols
+  -- FFNLanes columns processed per cycle from xHat banks.
   -------------------------------------------------------------------------
   w3RowIndex :: Signal dom (Index HiddenDimension)
   w3RowIndex = register 0 (RS.rsNextRowIndex w3RS)
@@ -350,7 +342,7 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
       , ITC.itcDownStreamReady = pure True
       , ITC.itcConsumeSignal   = w3ConsumeSignal
       }
-
+first
   w3OutputTxn = OTC.outputTransactionController cycleCounter headIdx
     OTC.OutputTransactionIn
       { OTC.otcAllDone       = w3AllDone
@@ -374,36 +366,66 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
     .&&. (not <$> w3OutputValid)
     .&&. (not <$> w3JustConsumed)
 
-  -- Serial inline computation for W3
-  (_w3MachState, w3FetchReq, _w3RowReset, _w3RowEnable, w3AllDone, _w3IdleReady,
-   _w3CompCounter, w3RowDone, w3SerialResult, w3ColPrefetch) =
-    serialRowAccum @dom @HiddenDimension @ModelDimension
-      w3EffInput w3WeightValid w3RowDone
-      w3RowIndex (LOADER.dramRowOut w3Lo) xHatBramRdData
+  (_w3MachState :: Signal dom MultiplierState, w3FetchReq, w3RowReset, w3RowEnable, w3AllDone, _w3IdleReady) =
+    matrixMultiplierStateMachine
+      w3EffInput w3WeightValid (pure True) w3RowDone w3RowIndex
 
-  -- Latch W3 row result and index for 1-cycle FFN BRAM read latency.
+  w3BankCtr :: Signal dom (Index XHatBankDepth)
+  w3BankCtr = register 0 $
+    mux w3RowReset  (pure 0) $
+    mux w3RowEnable (satSucc SatBound <$> w3BankCtr) $
+    w3BankCtr
+
+  w3XHatBankAddr :: Signal dom (Index XHatBankDepth)
+  w3XHatBankAddr = mux w3RowReset (pure 0) (satSucc SatBound <$> w3BankCtr)
+
+  w3LaneSum :: Signal dom FixedPoint
+  w3LaneSum = foldl1 (liftA2 (+)) $
+    imap (\(lane :: Index FFNLanes) _ ->
+        (fromIntegral <$>
+          ((\row ctr -> rowMantissas row !!
+              (toEnum (fromEnum ctr * natToNum @FFNLanes + fromEnum lane) :: Index ModelDimension))
+           <$> (LOADER.dramRowOut w3Lo) <*> w3BankCtr))
+        * (xHatBankRdData !! lane)
+      ) (repeat ())
+
+  w3Acc :: Signal dom FixedPoint
+  w3Acc = register 0 $
+    mux w3RowReset (pure 0) $
+    mux (w3RowEnable .&&. (not <$> w3RowDone)) (w3Acc + w3LaneSum) $
+    w3Acc
+
+  w3LastElemFlag :: Signal dom Bool
+  w3LastElemFlag = (w3BankCtr .==. pure maxBound) .&&. w3RowEnable
+
+  w3RowDoneRaw :: Signal dom Bool
+  w3RowDoneRaw = w3LastElemFlag .&&. (not <$> register False w3LastElemFlag)
+
+  w3RowDone :: Signal dom Bool
+  w3RowDone = register False w3RowDoneRaw
+
+  w3SerialResult :: Signal dom FixedPoint
+  w3SerialResult = scalePow2F <$> (rowExponent <$> LOADER.dramRowOut w3Lo) <*> w3Acc
+
+  -- Latch W3 result and row index for 1-cycle ffnBramAC read latency.
+  -- At w3RowDone cycle T: ffnAcBramRdAddr = w3RowIndex → slot A data arrives T+1.
   w3ResultLatch :: Signal dom FixedPoint
   w3ResultLatch = regEn 0 w3RowDone w3SerialResult
 
   w3RowIdxLatch :: Signal dom (Index HiddenDimension)
   w3RowIdxLatch = regEn 0 w3RowDone w3RowIndex
 
-  -- 1-cycle delay: FFN BRAM read for slot A[i] was issued on w3RowDone;
-  -- data arrives the next cycle. Compute SiLU(gate[i]) * up[i] → slot B[i].
+  -- 1-cycle delay: gate[i] = ffnBramRdData arrives the cycle after w3RowDone.
   w3WriteEnabled :: Signal dom Bool
   w3WriteEnabled = register False w3RowDone
 
-  w3SiluBramWriteOp :: Signal dom (Maybe (FFNBramAddr, FixedPoint))
-  w3SiluBramWriteOp = mux w3WriteEnabled
-    (Just <$> ((,)
-        <$> ((ffnSlotBBase +) . fromIntegral <$> w3RowIdxLatch)
-        <*> ((*) <$> (sigmoidLinearUnit <$> ffnBramRdData) <*> w3ResultLatch)))
-    (pure Nothing)
+  -- SiLU(gate[i]) * up[i], written to slot B banks
+  w3SiluResult :: Signal dom FixedPoint
+  w3SiluResult = (*) <$> (sigmoidLinearUnit <$> ffnBramRdData) <*> w3ResultLatch
 
   -------------------------------------------------------------------------
   -- W2 (Down) Phase — ModelDimension rows × HiddenDimension cols
-  --
-  -- Inline serial: column read from FFN BRAM slot B, results to slot C.
+  -- FFNLanes columns processed per cycle from slot B banks.
   -------------------------------------------------------------------------
   w2RowIndex :: Signal dom (Index ModelDimension)
   w2RowIndex = register 0 (RS.rsNextRowIndex w2RS)
@@ -453,36 +475,34 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
     matrixMultiplierStateMachine
       w2EffInput w2WeightValid (pure True) w2RowDone w2RowIndex
 
-  w2CompCounter :: Signal dom (Index HiddenDimension)
-  w2CompCounter = register 0 nextW2CompCounter
-
-  nextW2CompCounter :: Signal dom (Index HiddenDimension)
-  nextW2CompCounter =
+  -- Bank counter: Index SlotBBankDepth (0 .. HiddenDimension/FFNLanes - 1)
+  w2CompCounter :: Signal dom (Index SlotBBankDepth)
+  w2CompCounter = register 0 $
     mux w2RowReset  (pure 0) $
     mux w2RowEnable (satSucc SatBound <$> w2CompCounter) $
     w2CompCounter
 
-  -- BRAM pre-fetch for slot B column during FPDown
-  w2BramPrefetch :: Signal dom (Index HiddenDimension)
-  w2BramPrefetch =
-    mux w2RowReset (pure 0) (satSucc SatBound <$> w2CompCounter)
+  -- Pre-fetch address for slot B banks
+  w2SlotBBankAddr :: Signal dom (Index SlotBBankDepth)
+  w2SlotBBankAddr = mux w2RowReset (pure 0) (satSucc SatBound <$> w2CompCounter)
 
   w2WeightRow :: Signal dom (RowI8E HiddenDimension)
   w2WeightRow = LOADER.dramRowOut w2Lo
 
-  w2MantissaElem :: Signal dom (Signed 8)
-  w2MantissaElem = (!!) <$> (rowMantissas <$> w2WeightRow) <*> w2CompCounter
-
-  w2Product :: Signal dom FixedPoint
-  w2Product = (fromIntegral <$> w2MantissaElem) * ffnBramRdData
+  w2LaneSum :: Signal dom FixedPoint
+  w2LaneSum = foldl1 (liftA2 (+)) $
+    imap (\(lane :: Index FFNLanes) _ ->
+        (fromIntegral <$>
+          ((\row ctr -> rowMantissas row !!
+              (toEnum (fromEnum ctr * natToNum @FFNLanes + fromEnum lane) :: Index HiddenDimension))
+           <$> w2WeightRow <*> w2CompCounter))
+        * (slotBBankRdData !! lane)
+      ) (repeat ())
 
   w2Acc :: Signal dom FixedPoint
-  w2Acc = register 0 nextW2Acc
-
-  nextW2Acc :: Signal dom FixedPoint
-  nextW2Acc =
+  w2Acc = register 0 $
     mux w2RowReset (pure 0) $
-    mux (w2RowEnable .&&. (not <$> w2RowDone)) (w2Acc + w2Product) $
+    mux (w2RowEnable .&&. (not <$> w2RowDone)) (w2Acc + w2LaneSum) $
     w2Acc
 
   w2LastElemFlag :: Signal dom Bool

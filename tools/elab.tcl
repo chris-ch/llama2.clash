@@ -11,6 +11,7 @@
 # ----------------------------
 
 set_param general.maxThreads 1
+set_param synth.elaboration.rodinMoreOptions "rt::set_parameter max_loop_limit 5000000"
 
 # Project settings
 set PART "xczu7ev-ffvc1156-3-e"
@@ -84,21 +85,25 @@ report_compile_order -file [file join $OUT_DIR compile_order_pre_elab.rpt]
 # Determine top module automatically from Clash naming convention
 # ===================================================================
 
-# Clash always generates a top module whose name ends with "Top" 
-# and is usually the longest filename (or contains the full hierarchy)
-set top_candidates [lsort -command {apply { {a b} { expr {[string length $b] - [string length $a]} } }} \
+# Clash generates submodules with the full hierarchy path as a prefix
+# (e.g. LLaMa2_Decoder_Decoder_topEntity_foo.v) and the top-level module
+# with only the bare function name (e.g. decoder.v).  So the top is the
+# shortest .v filename — the one that does NOT carry a hierarchy prefix.
+
+set top_candidates [lsort -command {apply { {a b} { expr {[string length $a] - [string length $b]} } }} \
                          [glob -nocomplain -tails -directory $RTL_DIR *.v]]
 
+# Pick the first (shortest) file that doesn't contain the hierarchy separator
 set TOP ""
 foreach candidate $top_candidates {
-    if {[string match "*Top*" $candidate] || [string match "*topEntity*" $candidate]} {
+    if {![string match "*topEntity*" $candidate]} {
         set TOP [file rootname $candidate]
         break
     }
 }
 
 if {$TOP eq ""} {
-    # Fallback: take the longest filename (Clash top is almost always the biggest)
+    # Fallback: take the shortest filename overall
     set TOP [file rootname [lindex $top_candidates 0]]
 }
 
@@ -109,7 +114,10 @@ puts "INFO: Auto-detected top module = $TOP"
 # ===================================================================
 
 puts "Elaborating design..."
-synth_design -top $TOP -part $PART -rtl
+synth_design -top $TOP -part $PART -rtl \
+    -flatten_hierarchy none \
+    -no_lc \
+    -directive RuntimeOptimized
 
 # ===================================================================
 # Reports

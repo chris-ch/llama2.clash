@@ -339,3 +339,4 @@ Ready pulse at cycle 225,095. Output token: `"i"`.
 Ready pulse at cycle 337,874. Output token: `"b"`.
 
 Generated tokens: `" H"`, `"i"`, `"b"` … (matching the gold-standard `" Hibo and Anna…"` output).
+
