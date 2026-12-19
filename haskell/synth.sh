@@ -3,7 +3,7 @@
 # synth.sh — Run Clash Verilog synthesis for the LLaMA-2 decoder.
 #
 # Prerequisites:
-#   - cabal (clash-ghc is declared as a build-tool-depends in llama2.cabal
+#   - cabal (clash-ghc is declared as a build-tool-depends in openllm.cabal
 #     and is fetched/built automatically by cabal — no global install needed)
 #   - At least 64 GB RAM recommended for MODEL_260K full elaboration
 #
@@ -54,14 +54,14 @@ echo "=== Clash Verilog synthesis: $MODEL ($MODE) ==="
 echo "    Output dir : $OUT"
 
 # Ensure the library is compiled so Clash can load precompiled .hi files
-cabal build lib:llama2 2>&1
+cabal build lib:openllm 2>&1
 
-HI_DIR=$(find dist-newstyle -path "*/llama2-0.1.0.0/build" -type d | head -1)
+HI_DIR=$(find dist-newstyle -path "*/openllm-0.1.0.0/build" -type d | head -1)
 echo "    .hi dir    : $HI_DIR"
 
 mkdir -p "$OUT"
 
-# Default extensions from llama2.cabal — Clash doesn't read the cabal file
+# Default extensions from openllm.cabal — Clash doesn't read the cabal file
 EXTENSIONS=(
   -XAllowAmbiguousTypes
   -XBangPatterns
@@ -99,7 +99,7 @@ clash_run() {
   echo ""
   echo "--- [$label] $src (main-is: $main_is) ---"
   cabal exec -- clash --verilog "$CPP_FLAG" \
-    -iproject/llama2 \
+    -iproject/openllm \
     -hidir "$HI_DIR" \
     -odir  "$HI_DIR" \
     "${EXTENSIONS[@]}" \
@@ -114,12 +114,12 @@ case $MODE in
   full)
     mkdir -p "$OUT/full"
     cabal exec -- clash --verilog "$CPP_FLAG" \
-      -iproject/llama2 \
+      -iproject/openllm \
       -hidir "$HI_DIR" \
       -odir  "$HI_DIR" \
       "${EXTENSIONS[@]}" \
       -outputdir "$OUT/full" \
-      project/llama2/LLaMa2/Decoder/Decoder.hs \
+      project/openllm/LLaMa2/Decoder/Decoder.hs \
       2>&1 | tee "$OUT/clash.log"
     ;;
 
@@ -127,11 +127,11 @@ case $MODE in
     # Bottom-up: leaves first, top entity last.
     # Each step runs in its own Clash process — a failure here means that
     # block is the OOM bottleneck; blocks above it are not attempted.
-    clash_run "1-sampler"      project/llama2/LLaMa2/Sampling/Sampler.hs           samplerTop
-    clash_run "2-input-embed"  project/llama2/LLaMa2/Embedding/InputEmbedding.hs   inputEmbeddingTop
-    clash_run "3-output-proj"  project/llama2/LLaMa2/Embedding/OutputProjection.hs logitsProjectorTop
-    clash_run "4-layer-runner" project/llama2/LLaMa2/Decoder/LayerRunner.hs        layerRunnerTop
-    clash_run "5-decoder"      project/llama2/LLaMa2/Decoder/Decoder.hs            topEntity
+    clash_run "1-sampler"      project/openllm/LLaMa2/Sampling/Sampler.hs           samplerTop
+    clash_run "2-input-embed"  project/openllm/LLaMa2/Embedding/InputEmbedding.hs   inputEmbeddingTop
+    clash_run "3-output-proj"  project/openllm/LLaMa2/Embedding/OutputProjection.hs logitsProjectorTop
+    clash_run "4-layer-runner" project/openllm/LLaMa2/Decoder/LayerRunner.hs        layerRunnerTop
+    clash_run "5-decoder"      project/openllm/LLaMa2/Decoder/Decoder.hs            topEntity
     ;;
 esac
 

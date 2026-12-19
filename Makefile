@@ -10,9 +10,9 @@ MODE  ?= full
 ARGS  ?=
 
 CONTAINER := tools/container.sh
-IMAGE     := llama2-haskell:local
+IMAGE     := openllm-haskell:local
 
-# model-260k is on by default in llama2.cabal, so switch it off for other models.
+# model-260k is on by default in openllm.cabal, so switch it off for other models.
 FLAGS := $(if $(filter model-260k,$(MODEL)),-f model-260k,-f $(MODEL) -f -model-260k)
 
 .PHONY: image build run test test-full synth shell
@@ -24,10 +24,10 @@ image:
 		--tag $(IMAGE) .devcontainer
 
 build:
-	$(CONTAINER) cabal build exe:llama2 $(FLAGS)
+	$(CONTAINER) cabal build exe:openllm $(FLAGS)
 
 run:
-	$(CONTAINER) cabal run llama2 $(FLAGS) -- $(ARGS)
+	$(CONTAINER) cabal run openllm $(FLAGS) -- $(ARGS)
 
 test:
 	$(CONTAINER) make test

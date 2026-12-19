@@ -40,7 +40,7 @@ Notably, full Verilog generation is no longer limited to toy-scale models: in pr
 
 This makes the repository useful not just as a conceptual exercise, but as a realistic frontend for large-model hardware architecture experiments.
 
-## Running llama2
+## Running openllm
 
 The Haskell project lives in [`haskell/`](haskell/); model files remain in the
 repository-root `data/` directory. VS Code's **haskell build**, **haskell test**,
@@ -78,10 +78,10 @@ Larger checkpoints are also available for better output quality:
 wget --directory-prefix=../data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin
 ```
 
-Once a model is downloaded, you can run `llama2` immediately:
+Once a model is downloaded, you can run `openllm` immediately:
 
 ```shell
-cabal run llama2 --flag model-15m -- --temperature 0.8 --seed 123 "In that little town"
+cabal run openllm --flag model-15m -- --temperature 0.8 --seed 123 "In that little town"
 ```
 
 Example output (here using the 110M model):
@@ -99,7 +99,7 @@ From that day on, Lily and Tom became good friends. They would often talk and sh
 ## Reproducible output
 
 ```shell
-cabal run llama2 --flag model-15m -- --temperature 0 --seed 123 "Hi"
+cabal run openllm --flag model-15m -- --temperature 0 --seed 123 "Hi"
 ```
 
 ```text
@@ -110,7 +110,7 @@ Hippy's friends were scared too and they ran away. [...]"
 For debugging / testing with the 260K model:
 
 ```shell
-cabal run llama2 --flag model-260k -- --temperature 0 --seed 123 "Hi"
+cabal run openllm --flag model-260k -- --temperature 0 --seed 123 "Hi"
 ```
 
 ```text
@@ -142,14 +142,14 @@ To run a single test by name:
 ```shell
 make test ARGS='--test-options="--match \"Layer 0 output norm\""'
 # or directly:
-cabal test llama2-test -f model-nano -f -model-260k \
+cabal test openllm-test -f model-nano -f -model-260k \
   --test-show-details=direct \
   --test-options='--match "Layer 0 output norm"'
 ```
 
 ## Verilog generation
 
-`clash-ghc` is declared as a `build-tool-depends` in `llama2.cabal`, so Cabal fetches and builds the correct version automatically — no global install is needed.
+`clash-ghc` is declared as a `build-tool-depends` in `openllm.cabal`, so Cabal fetches and builds the correct version automatically — no global install is needed.
 
 Use `haskell/synth.sh` from the repository root (or `./synth.sh` from `haskell/`) to generate Verilog:
 

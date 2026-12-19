@@ -9,7 +9,7 @@
     {
       "label": "haskell container image",
       "type": "shell",
-      "command": "docker build --build-arg PATH=\"$PATH\" --build-arg USER_UID=\"$(id -u)\" --build-arg USER_GID=\"$(id -g)\" --file \"${workspaceFolder}/.devcontainer/Dockerfile\" --tag llama2-haskell:local \"${workspaceFolder}/.devcontainer\""
+      "command": "docker build --build-arg PATH=\"$PATH\" --build-arg USER_UID=\"$(id -u)\" --build-arg USER_GID=\"$(id -g)\" --file \"${workspaceFolder}/.devcontainer/Dockerfile\" --tag openllm-haskell:local \"${workspaceFolder}/.devcontainer\""
     },
     {
       // F7
@@ -19,7 +19,7 @@
       },
       "label": "haskell build",
       "type": "shell",
-      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash -c 'cabal configure && cabal build'",
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell openllm-haskell:local bash -c 'cabal configure && cabal build'",
       "dependsOn": "haskell container image",
       "dependsOrder": "sequence"
     },
@@ -28,7 +28,7 @@
       "group": "build",
       "type": "shell",
       "label": "haskell clean & build",
-      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash -c 'cabal clean && cabal configure && cabal build'",
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell openllm-haskell:local bash -c 'cabal clean && cabal configure && cabal build'",
       "dependsOn": "haskell container image",
       "dependsOrder": "sequence"
     },
@@ -40,14 +40,14 @@
       },
       "type": "shell",
       "label": "haskell test",
-      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local cabal test",
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell openllm-haskell:local cabal test",
       "dependsOn": "haskell container image",
       "dependsOrder": "sequence"
     },
     {
       "label": "haskell container shell",
       "type": "shell",
-      "command": "docker run --rm -it --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash",
+      "command": "docker run --rm -it --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell openllm-haskell:local bash",
       "dependsOn": "haskell container image",
       "dependsOrder": "sequence"
     }

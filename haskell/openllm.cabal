@@ -1,6 +1,6 @@
 cabal-version:  3.4
 
-name:           llama2
+name:           openllm
 version:        0.1.0.0
 description:    Please see the README on GitHub at <https://github.com/chris-ch/llama2.clash#readme>
 homepage:       https://github.com/chris-ch/llama2.clash#readme
@@ -158,7 +158,7 @@ library
       Tokenizer
       SimUtils
   hs-source-dirs:
-      project/llama2
+      project/openllm
   build-tool-depends:
       clash-ghc:clash
   if flag(model-nano)
@@ -170,11 +170,11 @@ library
   else
     buildable: False
 
-executable llama2
+executable openllm
   import: project-defaults
   main-is: Main.hs
   hs-source-dirs: project/app
-  build-depends: llama2
+  build-depends: openllm
   if flag(model-nano)
     ghc-options: -DMODEL_NANO
   elif flag(model-15m)
@@ -184,7 +184,7 @@ executable llama2
   else
     buildable: False
 
-test-suite llama2-test
+test-suite openllm-test
   import: project-defaults
   type: exitcode-stdio-1.0
   main-is: Spec.hs
@@ -208,7 +208,7 @@ test-suite llama2-test
       base
     , clash-prelude
     , hspec
-    , llama2
+    , openllm
     , QuickCheck
   ghc-options:
     -Wall
