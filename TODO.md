@@ -1,5 +1,8 @@
 # TODO
 
+Qwen3-1.7B work is tracked in [doc/qwen3-plan.md](doc/qwen3-plan.md). Item 1 below is part of its
+phase 2: the shared engine reads activations from block RAM, which removes these registers.
+
 ## Vivado elaboration OOM (110m / 7b models)
 
 Vivado runs out of memory elaborating the generated Verilog for large models.

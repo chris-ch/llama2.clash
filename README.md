@@ -2,6 +2,10 @@
 
 __WORK IN PROGRESS__
 
+> **Branch `qwen3-1.7b`:** this branch adapts the design to run **Qwen3-1.7B** with 4-bit weights,
+> INT8 activations and KV cache, and a 4K context. The RTL still implements Llama 2 for now. See the
+> [implementation plan](doc/qwen3-plan.md) and [size specification](doc/qwen3-sizes.md).
+
 <p align="center">
   <img src="assets/llama_cute.jpg" width="300" height="300" alt="Cute Llama">
 </p>
@@ -208,83 +212,25 @@ storage. The ZU5EG (`xczu5eg-sfvc784-2-e`) is the closest K26/KV260 proxy but of
 fewer resources and a lower speed grade — it is outclassed by the ZU7EV for this workload.
 
 
-## Migrating to LLaMa 3
+### Prototype device for Qwen3-1.7B
 
-LLaMa 3 shares the same decoder-only transformer skeleton, so the RTL blocks (`Decoder`,
-`LayerRunner`, `MultiHeadAttention`, `FeedForwardNetwork`, AXI memory subsystem) carry
-over unchanged. This section describes a **clean cut-over** — LLaMa 2 support is dropped
-entirely. No CPP guards are kept for the old model; files are updated in place.
+The Qwen3 work targets the **XC7V2000T** (Virtex-7), which AMD lists as available in the free Basic
+tier from Vivado 2026.1. Compared with the ZU7EV it has about five times the LUTs and more DSPs
+(2,160), but no UltraRAM, no embedded processor, DDR3 instead of DDR4, and a lower achievable clock.
+`tools/elab.tcl` still targets the ZU7EV.
 
-### 1. Model configuration (`LLaMa2/Types/ModelConfig.hs`)
+## Moving to Qwen3-1.7B
 
-Delete all existing `#elif MODEL_*` branches and replace the two synthesis-target
-configurations with:
+| | Llama 2 7B | Qwen3-1.7B |
+| --- | --- | --- |
+| Weights | 8-bit, ~7 GB | 4-bit, ~0.9 GB |
+| Activations at the multipliers | 32-bit | INT8 |
+| KV cache at 4K context | 32-bit, 4 GiB | INT8, 224 MiB |
+| Estimated speed on one DDR3-1600 channel | ~1 token/s | 9–11 tokens/s |
 
-| Model       | dim  | hidden | layers | Q heads | KV heads | head dim | vocab   | seq  |
-| ----------- | ---- | ------ | ------ | ------- | -------- | -------- | ------- | ---- |
-| LLaMa 3 8B  | 4096 | 14336  | 32     | 32      | 8        | 128      | 128,256 | 8192 |
-| LLaMa 3 70B | 8192 | 28672  | 80     | 64      | 8        | 128      | 128,256 | 8192 |
-
-`NumKeyValueHeads` already exists as a type parameter, so GQA is structurally supported.
-The jump to `VocabularySize = 128256` is the most impactful change: it widens both the
-embedding table and the output-projection matrix, and it directly drives the `ram_init`
-overflow issue described above — making the `blockRamU` fix a prerequisite for synthesis.
-Verify that `BankDepth` and `BankAddress` still fit in your chosen index type under the
-new `SequenceLength = 8192`.
-
-### 2. Rotary positional encoding (`LLaMa2/Layer/Attention/RotaryEncoding.hs`)
-
-Update the RoPE base frequency in place: **10,000 → 500,000**. Recompute the
-`freqCosF` / `freqSinF` tables baked into `RotaryEncodingComponentF` with the new theta.
-No structural change to `rotaryPositionEncoder` is required.
-
-### 3. Tokenizer (`Tokenizer.hs`)
-
-Replace `buildTokenizer` entirely. The LLaMa 2 SentencePiece binary parser is gone;
-LLaMa 3 uses a **tiktoken BPE** tokenizer (`tokenizer.model`):
-
-- Write a new tiktoken-format reader: base-64 encoded merge rules + a rank table.
-- Replace `encodeTokens` with a BPE merge loop on the new rank table (drop the
-  SentencePiece score-based merge logic).
-- Update `decodePiece` byte-fallback to tiktoken's byte-level vocabulary encoding
-  (`<0xNN>` handling changes slightly).
-
-The hardware path (`InputEmbedding`, `OutputProjection`) is unaffected.
-
-### 4. Checkpoint / weight parser (`Parser.hs`)
-
-Replace the raw-binary checkpoint parser entirely. LLaMa 3 weights ship as **safetensors**:
-
-- Read the safetensors JSON header to extract tensor names, dtypes, and byte offsets.
-- Map Meta's canonical tensor names (`model.layers.N.self_attn.q_proj.weight`, etc.) to
-  the flat weight layout expected by `WeightsLayout.hs`.
-- LLaMa 3 weights are **bfloat16**; add a bfloat16 → float32 conversion step at the
-  parser boundary before handing values to `ParametersQuantization`.
-
-### 5. Weights memory layout (`LLaMa2/Memory/WeightsLayout.hs`, `KVCacheLayout.hs`)
-
-LLaMa 3 drops to 8 KV heads for both the 8B and 70B variants, significantly shrinking K
-and V weight matrices relative to Q. Update the DRAM address arithmetic in `WeightsLayout`
-for the new `NumQueryHeads / NumKeyValueHeads` ratio and confirm regions remain
-non-overlapping. Recalculate `KVCacheLayout`'s `BankDepth` for `SequenceLength = 8192`.
-
-### 6. Cabal flags (`llama2.cabal`)
-
-Remove all `model-7b`, `model-13b`, `model-70b` (and smaller LLaMa 2) flags. Replace with
-`model-llama3-8b` and `model-llama3-70b`. Keep `model-nano` and `model-260k` as fast
-simulation targets if desired, but update their CPP guards to be LLaMa-3-neutral names.
-
-### Summary of files to change
-
-| File | Change |
-| ---- | ------ |
-| `LLaMa2/Types/ModelConfig.hs` | Replace all `MODEL_*` branches with `MODEL_LLAMA3_8B` / `MODEL_LLAMA3_70B` |
-| `LLaMa2/Layer/Attention/RotaryEncoding.hs` | Update RoPE theta base (10,000 → 500,000) |
-| `Tokenizer.hs` | Replace SentencePiece parser with tiktoken BPE reader |
-| `Parser.hs` | Replace binary checkpoint parser with safetensors reader + bfloat16 conversion |
-| `LLaMa2/Memory/WeightsLayout.hs` | Update address map for new GQA ratio and vocab size |
-| `LLaMa2/Memory/KVCacheLayout.hs` | Recalculate bank sizing for `SequenceLength = 8192` |
-| `llama2.cabal` | Replace LLaMa 2 flags with `model-llama3-8b` / `model-llama3-70b` |
+The main changes are one shared compute engine in place of one per head, wider accumulators, the new
+data formats, QK-Norm, and a new converter and tokenizer. Details, phases and open decisions are
+in [doc/qwen3-plan.md](doc/qwen3-plan.md), and all sizes in [doc/qwen3-sizes.md](doc/qwen3-sizes.md).
 
 ---
 
