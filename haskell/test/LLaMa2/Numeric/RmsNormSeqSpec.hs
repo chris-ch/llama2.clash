@@ -25,14 +25,19 @@ runSim
 runSim validIns xs ws cycles =
   P.take cycles $ P.zip valids results
  where
-  (validSig, resultSig, _, _) =
+  (validSig, resultSig) =
     exposeClockResetEnable
-      (let (v, r, c, rn) = rmsNormSeq (fromList validIns) xi (fromList ws)
+      (let (v, wr, c, _) = rmsNormSeq (fromList validIns) xi wi
            xi = (!!) <$> fromList xs <*> c
-       in (v, r, c, rn))
+           wi = (!!) <$> fromList ws <*> c
+           -- Stand-in for the caller's xHat BRAM: collect the element writes.
+           xHat = register (repeat 0) (applyWrite <$> wr <*> xHat)
+       in (v, xHat))
       CS.systemClockGen
       CS.resetGen
       CS.enableGen
+  applyWrite :: Maybe (Index N, FixedPoint) -> Vec N FixedPoint -> Vec N FixedPoint
+  applyWrite = maybe id (\(i, e) -> replace i e)
   valids  = sample validSig
   results = sample resultSig
 

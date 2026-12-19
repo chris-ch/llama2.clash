@@ -3,20 +3,18 @@ module LLaMa2.Layer.Attention.QKVProjectionSpec (spec) where
 import Clash.Prelude
 import qualified Prelude as P
 import qualified Clash.Signal as CS
-import qualified Data.List as DL
 import qualified LLaMa2.Memory.AXI.Master as Master
 import qualified LLaMa2.Memory.AXI.Slave as Slave
 import LLaMa2.Memory.AXI.Types
-import qualified LLaMa2.Numeric.Operations as OPS
 import LLaMa2.Numeric.Quantization (MatI8E, RowI8E (..))
-import LLaMa2.Numeric.Types (Exponent, FixedPoint, Mantissa)
+import LLaMa2.Numeric.Types (FixedPoint)
 import LLaMa2.Types.ModelConfig
 import qualified Simulation.Parameters as PARAM
 import Test.Hspec
 import qualified Simulation.DRAMBackedAxiSlave as DRAMSlave
-import Data.Maybe (isNothing, isJust)
+import Data.Maybe (catMaybes, isNothing, isJust)
 import qualified LLaMa2.Memory.WeightsLayout as Layout
-import LLaMa2.Layer.Attention.QueryHeadProjector (queryHeadProjector, QHeadDebugInfo (..))
+import LLaMa2.Layer.Attention.QueryHeadProjector (queryHeadProjector)
 
 -- Read-only AXI stub that returns all beats in 'payload' per AR.
 -- - ARREADY always True
@@ -87,24 +85,6 @@ createMockDRAMForRow
 createMockDRAMForRow row arvalidSig =
   let wordsL = Layout.multiWordRowPacker @ModelDimension row  -- [BitVector 512], length = WordsPerRow ModelDimension
   in  createMockDRAMBurstL wordsL arvalidSig
-
--- Diagnostic record for cycle-by-cycle comparison
-data CycleDiagnostic = CycleDiagnostic
-  { cycleNum :: Int,
-    rowIdx :: Index HeadDimension,
-    state :: OPS.MultiplierState,
-    rowReset :: Bool,
-    rowEnable :: Bool,
-    fetchValid :: Bool,
-    firstMant :: Mantissa,
-    accumVal :: FixedPoint,
-    rowResult :: FixedPoint,
-    rowDone :: Bool,
-    qOutVec :: Vec HeadDimension FixedPoint,
-    expsWL :: Exponent,
-    mant0WL :: Mantissa
-  }
-  deriving (Show, Eq)
 
 -- Create test parameters with specific weight pattern
 createTestParams :: MatI8E HeadDimension ModelDimension -> PARAM.DecoderParameters
@@ -190,7 +170,7 @@ spec = do
           sinVec = pure (repeat 0.0) :: Signal System (Vec RotaryPositionalEmbeddingDimension FixedPoint)
           input = pure inputVec :: Signal System (Vec ModelDimension FixedPoint)
 
-          (masterOut, _qOut, _validOut, _readyOut, debugInfo) =
+          (masterOut, qWrite, validOut, _readyOut) =
             exposeClockResetEnable
               ( queryHeadProjector
                   (pure 0)
@@ -199,7 +179,7 @@ spec = do
                   headIdx
                   validIn
                   downStreamReady
-                  (pure False)   -- consumeSignal: never consume; we only check rowDone pulses
+                  (pure False)   -- consumeSignal: never consume; we only check the Q writes
                   cosVec
                   sinVec
                   input
@@ -210,70 +190,35 @@ spec = do
 
           arvalidSignal = Master.arvalid masterOut
 
-          -- Sample each signal once (shared across all diagnostics)
-          rowIdxs    = sampleN maxCycles (qhRowIndex debugInfo)
-          states     = sampleN maxCycles (qhState debugInfo)
-          rowResets  = sampleN maxCycles (qhRowReset debugInfo)
-          rowEnables = sampleN maxCycles (qhRowEnable debugInfo)
-          fetchValids = sampleN maxCycles (qhFetchValid debugInfo)
-          firstMants = sampleN maxCycles (qhFirstMant debugInfo)
-          accumVals  = sampleN maxCycles (qhAccumValue debugInfo)
-          rowResults = sampleN maxCycles (qhRowResult debugInfo)
-          rowDones   = sampleN maxCycles (qhRowDone debugInfo)
-          qOutVecs   = sampleN maxCycles (qhQOut debugInfo)
-          expsWLs    = sampleN maxCycles (qhCurrentRowExp debugInfo)
-          mant0WLs   = sampleN maxCycles (qhCurrentRowMant0 debugInfo)
+      it "writes each row exactly once, in order, then raises outputValid" $ do
+        let writes = catMaybes (sampleN maxCycles qWrite)
+        P.map P.fst writes `shouldBe` [minBound .. maxBound]
+        P.last (sampleN maxCycles validOut) `shouldBe` True
 
-          diagnostics = flip P.map [0 .. maxCycles - 1] $ \i ->
-            CycleDiagnostic
-              { cycleNum = i,
-                rowIdx = rowIdxs P.!! i,
-                state = states P.!! i,
-                rowReset = rowResets P.!! i,
-                rowEnable = rowEnables P.!! i,
-                fetchValid = fetchValids P.!! i,
-                firstMant = firstMants P.!! i,
-                accumVal = accumVals P.!! i,
-                rowResult = rowResults P.!! i,
-                rowDone = rowDones P.!! i,
-                qOutVec = qOutVecs P.!! i,
-                expsWL = expsWLs P.!! i,
-                mant0WL = mant0WLs P.!! i
-              }
-
-      it "completes all rows successfully" $ do
-        let doneCycles = P.filter rowDone diagnostics
-        P.length doneCycles `shouldBe` natToNum @HeadDimension
-
-    it "resets rowIndex to 0 immediately upon Idle state" $ do
-      let maxCycles = 100
+    it "restarts from row 0 after the output is consumed" $ do
+      let maxCycles = 1000
           row0 = RowI8E {rowMantissas = repeat 1, rowExponent = 0}
-          testMatrix = repeat row0
-          params = createTestParams testMatrix
-
-          validIn = fromList ([False, True] P.++ P.replicate 98 False)
+          params = createTestParams (repeat row0)
 
           stubSlaveIn = exposeClockResetEnable
             (DRAMSlave.createDRAMBackedAxiSlave (pure 0) params masterOut)
             CS.systemClockGen CS.resetGen CS.enableGen
 
-          (masterOut, _, _, _, debugInfo) = exposeClockResetEnable
-              (queryHeadProjector (pure 0) stubSlaveIn 0 0 validIn (pure True) (pure True)
+          -- Consume each result with a one-cycle pulse, then submit the next input.
+          (validIn, consume) = exposeClockResetEnable
+            ( let consumeS = register False (isRising False validOut)
+                  restart  = register False (register False consumeS)
+               in (fromList ([False, True] P.++ P.repeat False) .||. restart, consumeS) )
+            CS.systemClockGen CS.resetGen CS.enableGen
+
+          (masterOut, qWrite, validOut, _) = exposeClockResetEnable
+              (queryHeadProjector (pure 0) stubSlaveIn 0 0 validIn (pure True) consume
                 (pure (repeat 1.0) :: Signal System (Vec RotaryPositionalEmbeddingDimension FixedPoint))
                 (pure (repeat 0.0) :: Signal System (Vec RotaryPositionalEmbeddingDimension FixedPoint))
                 (pure (repeat 1.0)))
               CS.systemClockGen CS.resetGen CS.enableGen
 
-          states = sampleN maxCycles (qhState debugInfo)
-          rowIndices = sampleN maxCycles (qhRowIndex debugInfo)
+          allRows = [minBound .. maxBound] :: [Index HeadDimension]
+          addresses = P.map P.fst (catMaybes (sampleN maxCycles qWrite))
 
-          -- Find cycle where we transition Done -> Idle
-          idlesAfterWork = DL.elemIndices OPS.MIdle states
-          lateIdles = P.filter (> 10) idlesAfterWork -- Filter initial idles
-
-      case lateIdles of
-        [] -> P.return () -- Test might be too short to see Idle return
-        (i:_) -> do
-           let idxAtIdle = rowIndices P.!! i
-           P.putStrLn $ "Index at first Return-to-Idle (Cycle " P.++ show i P.++ "): " P.++ show idxAtIdle
-           idxAtIdle `shouldBe` 0
+      P.take (2 P.* P.length allRows) addresses `shouldBe` allRows P.++ allRows

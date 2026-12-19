@@ -42,16 +42,40 @@ This makes the repository useful not just as a conceptual exercise, but as a rea
 
 ## Running llama2
 
+The Haskell project lives in [`haskell/`](haskell/); model files remain in the
+repository-root `data/` directory. VS Code's **haskell build**, **haskell test**,
+and **haskell container shell** tasks run Cabal in the Docker image defined by
+`.devcontainer/Dockerfile`, mounting the repository at `/workspace`. The shell
+task is useful for running commands such as `cabal run`; host-side Vivado scripts
+stay in `tools/`. Clash writes RTL to the shared repository-root `temp/`
+directory for Vivado to consume.
+
+From a terminal on the host, use the top-level `Makefile`; nothing but Docker and
+`make` is needed outside the container:
+
+```shell
+make image        # build the container image (first time, or after Dockerfile changes)
+make build
+make run MODEL=model-15m ARGS='--temperature 0.8 --seed 123 "In that little town"'
+make test         # or test-full
+make synth MODEL=model-nano MODE=hierarchical
+make shell
+```
+
+For anything else, `tools/container.sh <command>` runs a command in `haskell/`
+inside the container. The bare `cabal` commands below can be run this way.
+VS Code's Haskell extension also uses the container, through `tools/hls.sh`.
+
 You will need to download one of the pretrained model checkpoints, for example the TinyStories models from [Hugging Face](https://huggingface.co/karpathy/tinyllamas/tree/main):
 
 ```shell
-wget --directory-prefix=data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+wget --directory-prefix=../data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
 ```
 
 Larger checkpoints are also available for better output quality:
 
 ```shell
-wget --directory-prefix=data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin
+wget --directory-prefix=../data https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin
 ```
 
 Once a model is downloaded, you can run `llama2` immediately:
@@ -127,18 +151,18 @@ cabal test llama2-test -f model-nano -f -model-260k \
 
 `clash-ghc` is declared as a `build-tool-depends` in `llama2.cabal`, so Cabal fetches and builds the correct version automatically — no global install is needed.
 
-Use `synth.sh` to generate Verilog:
+Use `haskell/synth.sh` from the repository root (or `./synth.sh` from `haskell/`) to generate Verilog:
 
 ```shell
 # Full synthesis (default)
-./synth.sh model-nano
-./synth.sh model-7b
-./synth.sh model-13b
-./synth.sh model-70b
+./haskell/synth.sh model-nano
+./haskell/synth.sh model-7b
+./haskell/synth.sh model-13b
+./haskell/synth.sh model-70b
 
 # Hierarchical synthesis, bottom-up (optional — useful for isolating OOM failures)
 # Each block runs in its own Clash process; stops at the first failure.
-./synth.sh model-70b hierarchical
+./haskell/synth.sh model-70b hierarchical
 ```
 
 All model variants from `ModelConfig.hs` are supported:
@@ -147,14 +171,14 @@ All model variants from `ModelConfig.hs` are supported:
 | ------------ | ---- | ------------ | ------ | --------- | --------------------------------------- |
 | `model-nano` | 8    | 4/2          | 2      | 512       | Tiny dims, fast simulation tests        |
 | `model-260k` | 64   | 8/4          | 5      | 512       | Default; 260K parameter reference model |
-| `model-15m`  | 288  | 6/6          | 6      | 32000     | Requires `./data/stories15M.bin`        |
-| `model-42m`  | 512  | 8/8          | 8      | 32000     | Requires `./data/stories42M.bin`        |
-| `model-110m` | 768  | 12/12        | 12     | 32000     | Requires `./data/stories110M.bin`       |
+| `model-15m`  | 288  | 6/6          | 6      | 32000     | Requires `../data/stories15M.bin`       |
+| `model-42m`  | 512  | 8/8          | 8      | 32000     | Requires `../data/stories42M.bin`       |
+| `model-110m` | 768  | 12/12        | 12     | 32000     | Requires `../data/stories110M.bin`      |
 | `model-7b`   | 4096 | 32/32        | 32     | 32000     | Synthesis only                          |
 | `model-13b`  | 5120 | 40/40        | 40     | 32000     | Synthesis only                          |
 | `model-70b`  | 7168 | 64/64        | 70     | 32000     | Synthesis only                          |
 
-Output Verilog is written to `/tmp/clash-verilog-<model>/`, with one subdirectory per block. Per-block logs (`clash-1-sampler.log`, etc.) are kept there for inspection.
+Output Verilog is written to the repository-root `temp/clash-verilog-<model>/` directory, with one subdirectory per block. This keeps generated RTL visible to host-side Vivado when Clash runs in Docker. Per-block logs (`clash-1-sampler.log`, etc.) are kept there for inspection.
 
 Hierarchical mode synthesises five blocks independently, bottom-up:
 

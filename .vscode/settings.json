@@ -1,0 +1,4 @@
+{
+  // Run the language server in the Haskell container instead of via GHCup.
+  "haskell.serverExecutablePath": "${workspaceFolder}/tools/hls.sh"
+}
