@@ -7,6 +7,11 @@
   },
   "tasks": [
     {
+      "label": "haskell container image",
+      "type": "shell",
+      "command": "docker build --build-arg PATH=\"$PATH\" --build-arg USER_UID=\"$(id -u)\" --build-arg USER_GID=\"$(id -g)\" --file \"${workspaceFolder}/.devcontainer/Dockerfile\" --tag llama2-haskell:local \"${workspaceFolder}/.devcontainer\""
+    },
+    {
       // F7
       "group": {
         "kind": "build",
@@ -14,14 +19,18 @@
       },
       "label": "haskell build",
       "type": "shell",
-      "command": "cabal configure && cabal build"
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash -c 'cabal configure && cabal build'",
+      "dependsOn": "haskell container image",
+      "dependsOrder": "sequence"
     },
     {
       // F6
       "group": "build",
       "type": "shell",
       "label": "haskell clean & build",
-      "command": "cabal clean && cabal configure && cabal build"
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash -c 'cabal clean && cabal configure && cabal build'",
+      "dependsOn": "haskell container image",
+      "dependsOrder": "sequence"
     },
     {
       // F8
@@ -31,7 +40,16 @@
       },
       "type": "shell",
       "label": "haskell test",
-      "command": "cabal test"
+      "command": "docker run --rm --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local cabal test",
+      "dependsOn": "haskell container image",
+      "dependsOrder": "sequence"
+    },
+    {
+      "label": "haskell container shell",
+      "type": "shell",
+      "command": "docker run --rm -it --volume \"${workspaceFolder}:/workspace\" --volume \"${env:HOME}/.ssh:/home/haskell/.ssh:ro\" --workdir /workspace/haskell llama2-haskell:local bash",
+      "dependsOn": "haskell container image",
+      "dependsOrder": "sequence"
     }
   ]
 }

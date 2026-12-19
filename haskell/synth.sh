@@ -27,9 +27,11 @@
 
 set -euo pipefail
 
+cd "$(dirname "$0")"
+
 MODEL=${1:-model-260k}
 MODE=${2:-full}
-OUT=/tmp/clash-verilog-$MODEL
+OUT=../temp/clash-verilog-$MODEL
 
 case $MODEL in
   model-nano)   CPP_FLAG=-DMODEL_NANO   ;;

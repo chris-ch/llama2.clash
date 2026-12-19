@@ -27,23 +27,23 @@ decoderConst = unsafePerformIO $ do
 weightFile :: FilePath
 weightFile =
 #ifdef MODEL_NANO
-  "./data/stories260K.bin"
+  "../data/stories260K.bin"
 #elif MODEL_260K
-  "./data/stories260K.bin"
+  "../data/stories260K.bin"
 #elif MODEL_15M
-  "./data/stories15M.bin"
+  "../data/stories15M.bin"
 #elif MODEL_42M
-  "./data/stories42M.bin"
+  "../data/stories42M.bin"
 #elif MODEL_110M
-  "./data/stories110M.bin"
+  "../data/stories110M.bin"
 #else
-  "./data/stories260K.bin"
+  "../data/stories260K.bin"
 #endif
 
 tokenizerFile :: FilePath
 tokenizerFile =
 #if defined(MODEL_NANO) || defined(MODEL_260K)
-  "./data/tok512.bin"
+  "../data/tok512.bin"
 #else
-  "./data/tokenizer.bin"
+  "../data/tokenizer.bin"
 #endif

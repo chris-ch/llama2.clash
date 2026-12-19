@@ -12,8 +12,6 @@ copyright:      2023 Christophe Alexandre
 license:        MIT
 license-file:   LICENSE
 build-type:     Simple
-extra-source-files:
-    README.md
 
 source-repository head
   type: git
