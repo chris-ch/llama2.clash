@@ -29,3 +29,5 @@ core
 .claude/settings.local.json
 .Xil
 *.jou
+__pycache__
+.venv

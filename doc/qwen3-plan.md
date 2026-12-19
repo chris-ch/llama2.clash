@@ -1,7 +1,7 @@
 # Qwen3-1.7B implementation plan
 
-Run Qwen3-1.7B on an FPGA with 4-bit weights, INT8 activations, an INT8 KV cache and a 4,096-token
-context. All sizes are in the [size specification](qwen3-sizes.md).
+Run Qwen3-1.7B on an FPGA with 4-bit weights, INT8 activations, an INT8 KV cache and an 8,192-token
+context, with thinking mode working. All sizes are in the [size specification](qwen3-sizes.md).
 
 Performance and resource figures in this document are estimates. Nothing has been synthesised yet.
 
@@ -15,7 +15,8 @@ Performance and resource figures in this document are estimates. Nothing has bee
 | KV cache | INT8, one 16-bit scale per head vector |
 | Hidden state between layers | 32-bit fixed point, ±32,768 |
 | Compute | One shared engine with 256 multipliers |
-| Context | 4,096 tokens (the model itself allows 40,960) |
+| Thinking mode | Required |
+| Context | 8,192 tokens, configurable (the model itself allows 40,960) |
 | Prototype device | XC7V2000T (Virtex-7), Vivado 2026.1 Basic |
 | Assumed memory | One 64-bit DDR3-1600 channel: 12.8 GB/s peak, 10.24 GB/s at 80% efficiency |
 | Assumed clock | 200 MHz; at least 160 MHz is needed to keep up with the memory |
@@ -26,7 +27,7 @@ Performance and resource figures in this document are estimates. Nothing has bee
 | --------- | ----- | --------- | ----- |
 | `ModelDimension` | 2048 | `HeadDimension` | 128 |
 | `HiddenDimension` | 6144 | `VocabularySize` | 151,936 |
-| `NumLayers` | 28 | `SequenceLength` | 4096 |
+| `NumLayers` | 28 | `SequenceLength` | 8192 |
 | `NumQueryHeads` | 16 | RoPE base | 1,000,000 |
 | `NumKeyValueHeads` | 8 | RMSNorm epsilon | 1e-6 |
 
@@ -37,15 +38,16 @@ Input and output embeddings are shared. There are no bias terms.
 | Item | Value |
 | ---- | ----- |
 | Weights, including scales | 914 MB |
-| KV cache at 4,096 tokens, including scales | 239 MB |
-| Total DRAM | 1.15 GB |
+| KV cache at 8,192 tokens, including scales | 477 MB |
+| Total DRAM | 1.39 GB |
 | Generation, empty context | 10.9 tokens/s |
-| Generation, full context | 8.7 tokens/s |
+| Generation, full context | 7.2 tokens/s |
+| Generating 4,000 thinking tokens | 7 min |
 | Wait after a 1,000-token prompt | 77 s |
 | Wait after a 4,000-token prompt | 5.7 min |
 
 The engine is twice as wide as one token needs when reading weights. Using the other half to process
-two prompt tokens at once would cut the prompt times almost by half (40 s and 3.1 min). This is
+two prompt tokens at once would cut the prompt times almost by half (40 s and 3.3 min). This is
 optional in the first version.
 
 ## What must change
@@ -64,7 +66,7 @@ loaded from DRAM.
 - **Slow FFN.** `FFNProjector` uses 4 lanes. The Qwen3 FFN would take 264 million cycles per token,
   or 1.3 s at 200 MHz.
 - **Slow attention.** `KVCacheBankController` handles one element per cycle, about 300 cycles per
-  cached position. At 4,096 positions that is roughly 0.17 s per token.
+  cached position. At 8,192 positions that is roughly 0.34 s per token.
 - **Activations in registers.** `rcColumn` is a full `Vec ModelDimension FixedPoint`: 65,536 bits per
   copy for Qwen3. This already causes Vivado to run out of memory (see [TODO.md](../TODO.md)).
 
@@ -112,23 +114,53 @@ The target architecture avoids this in three ways:
 Phases run in order, except that the converter and tokenizer (4a) can start once the number formats
 are fixed at the end of phase 1.
 
-### Phase 1: numeric model in Python
+### Phase 1: quantized model in Python
 
-Decides whether the number formats work, before any RTL is written.
+Decides whether the number formats work, before any RTL is written. We quantise the original model
+ourselves rather than start from a published 4-bit checkpoint:
 
-- [ ] Run the original model and record reference logits and perplexity on a fixed text sample
-- [ ] Record the range of every intermediate value, up to 4,096 tokens
-- [ ] Model 4-bit group weights; compare candidate encodings for the 8-bit group scale
+- The [MLX AWQ](https://huggingface.co/mlx-community/Qwen3-1.7B-4bit-AWQ) checkpoint adds an offset to
+  every weight group, and defines no activation or KV cache format. It remains useful for comparison.
+- [EdgeRazor](https://huggingface.co/zhangsq-nju/Qwen3-1.7B-EdgeRazor-4bit) has nearly the right formats,
+  but was trained without thinking mode. Its INT8 rules are our starting point: one activation scale per
+  256 elements, one KV scale per 128-element head vector.
+
+The code is in [`python/`](../python/).
+
+1a. Baseline
+
+- [ ] Run the original model; record reference logits, perplexity and thinking-mode accuracy
+
+1b. Weights
+
+- [ ] Quantise to signed 4 bits without offsets, in groups of 32, 64, 128 and 256
+- [ ] Compare plain rounding with a calibrated method (GPTQ or AWQ), calibrated on the model's own
+      thinking output
+- [ ] Compare candidate encodings for the group scale
+
+1c. Activations and KV cache
+
 - [ ] Model the INT8 KV cache
-- [ ] Model INT8 activations with one scale per vector; if too coarse, try one scale per 32 elements,
-      then 16-bit activations
-- [ ] Confirm the ranges of the hidden state, SiLU output and logits
-- [ ] Model the integer arithmetic exactly, including rounding, saturation and lookup tables
-- [ ] Write the chosen formats to `doc/qwen3-numerics.md` and export reference vectors for the RTL tests
+- [ ] Model INT8 activations with one scale per vector, per 256 and per 32 elements; if still too coarse,
+      16-bit activations
 
-**Done when** perplexity is within 5% of the original model and no accumulator saturates on the test
-text. The 5% limit is a proposal. If it fails, revisit group size, 5- or 6-bit weights, or
-quantisation-aware methods such as AWQ before continuing.
+1d. Exact integer model
+
+- [ ] Record the range of every intermediate value, up to 8,192 tokens, and confirm the ranges of the
+      hidden state, SiLU output and logits
+- [ ] Model the integer arithmetic exactly, including rounding, saturation and lookup tables
+- [ ] Write the chosen formats to `doc/qwen3-numerics.md`, update the size specification, and export
+      reference vectors for the RTL tests
+
+**Done when**, compared with the original model:
+
+- perplexity is within 5%,
+- accuracy on the thinking-mode problems shows no clear drop,
+- it does not loop or run out of tokens noticeably more often,
+- and no accumulator saturates on the test text.
+
+These limits are proposals. Perplexity alone is not enough, because small errors can build up over a long
+chain of reasoning. If the limits are missed, consider 5- or 6-bit weights, or training with quantisation.
 
 ### Phase 2: shared engine, on the existing Llama models
 
@@ -163,7 +195,7 @@ current 260K reference values assume 32-bit activations, so they must be regener
 
 - [ ] Converter from safetensors to the DRAM image, including the RoPE reordering
 - [ ] Tokenizer, checked against the Hugging Face tokenizer on a mixed-language sample
-- [ ] Chat template, stop tokens, and a clean stop at 4,096 tokens
+- [ ] Chat template, stop tokens, and a clean stop at 8,192 tokens
 
 4b. Hardware
 
@@ -200,8 +232,9 @@ checks should use single layers, or Verilator on the generated Verilog.
 | Decision | Needed by | Default |
 | -------- | --------- | ------- |
 | Process two prompt tokens at once? | Start of phase 2 | No, but keep it possible |
+| Weight group size | End of phase 1 | 32 |
 | Activation format | End of phase 1 | INT8, one scale per vector |
-| Acceptable quality loss | Start of phase 1 | 5% perplexity increase |
+| Acceptable quality loss | Before judging 1b | Limits listed in phase 1 |
 | Which XC7V2000T board, and its memory | Start of phase 5 | One 64-bit DDR3-1600 channel |
 | Host link | Start of phase 5 | PCIe |
 

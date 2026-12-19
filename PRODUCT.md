@@ -14,7 +14,7 @@ Branch `qwen3-1.7b`: the product target is now **Qwen3-1.7B**. Work is planned i
 - Activations: INT8 at the multipliers, 32-bit hidden state between layers
 - Compute: one shared engine with 256 multipliers, plus a 128-multiplier unit for V
 - Memory access: one 512-bit AXI port, bursts of at most 64 beats (4 KiB)
-- Addressing: 32-bit is sufficient (1.15 GB used in total)
+- Addressing: 32-bit is sufficient (1.39 GB used in total)
 
 **Performance target** (estimates, one 64-bit DDR3-1600 channel)
 

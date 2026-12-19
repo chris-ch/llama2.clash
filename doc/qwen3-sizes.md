@@ -19,7 +19,7 @@ How to read the figures:
 | KV heads | 8 | 3 bits |
 | Head dimension | 128 | 7 bits |
 | Vocabulary | 151,936 | 18 bits |
-| Context length | 4,096 | 12 bits |
+| Context length | 8,192 | 13 bits |
 | Query heads per KV head | 2 | 1 bit |
 | Rotary pairs per head | 64 | 6 bits |
 
@@ -75,8 +75,8 @@ Widths are for the worst possible input, so none of these sums can overflow.
 | Full row, 2,048 columns (64 groups) | 530,595,840 | 30 bits signed |
 | Full row, 6,144 columns (192 groups) | 1,591,787,520 | 32 bits signed |
 | Q·K, 128 × (INT8 × INT8) | 2,064,512 | 22 bits signed |
-| Softmax denominator, 4,096 terms | 134,217,728 | 28 bits unsigned |
-| Weighted V, 4,096 × (16-bit × INT8) | 34,090,782,720 | 36 bits signed |
+| Softmax denominator, 8,192 terms | 268,435,456 | 29 bits unsigned |
+| Weighted V, 8,192 × (16-bit × INT8) | 68,181,565,440 | 37 bits signed |
 | RMSNorm sum of squares, 2,048 elements | 2^41 | 64 bits (`UFixed 42 22`) |
 | RMSNorm sum of squares, 128 elements (QK-Norm) | 2^37 | Same 64-bit unit |
 | Sampler sum of exponentials, 151,936 terms | 4,978,638,848 | 33 bits unsigned |
@@ -116,16 +116,16 @@ One address space, byte addresses, every region aligned to 4 KiB.
 | Header (matrix exponents, configuration) | `0x00000000` | 4,096 |
 | Embedding / output | `0x00001000` | 165,306,368 |
 | Final norm | `0x09DA7000` | 8,192 |
-| Rotary cos and sin | `0x09DA9000` | 1,048,576 |
-| Layers 0 to 27 | `0x09EA9000` | 749,256,704 |
-| K cache | `0x36935000` | 117,440,512 |
-| V cache | `0x3D935000` | 117,440,512 |
-| K scales | `0x44935000` | 1,835,008 |
-| V scales | `0x44AF5000` | 1,835,008 |
-| **End** | `0x44CB5000` | **1,154,174,976** |
+| Rotary cos and sin | `0x09DA9000` | 2,097,152 |
+| Layers 0 to 27 | `0x09FA9000` | 749,256,704 |
+| K cache | `0x36A35000` | 234,881,024 |
+| V cache | `0x44A35000` | 234,881,024 |
+| K scales | `0x52A35000` | 3,670,016 |
+| V scales | `0x52DB5000` | 3,670,016 |
+| **End** | `0x53135000` | **1,393,774,592** |
 
-- Total: 1.15 GB (1.07 GiB), so addresses need 31 bits and 2 GB of DRAM is enough.
-- Image loaded at start-up (everything before the KV cache): 915,623,936 bytes (916 MB).
+- Total: 1.39 GB (1.30 GiB), so addresses need 31 bits and 2 GB of DRAM is enough.
+- Image loaded at start-up (everything before the KV cache): 916,672,512 bytes (917 MB).
 
 ### Inside one layer
 
@@ -150,12 +150,12 @@ Order: `[layer][KV head][position][element]`.
 | Item | Size |
 | ---- | ---- |
 | One K or V vector | 128 bytes, 2 beats |
-| K for one layer and head, full context | 512 KiB, 8,192 beats |
-| K scales for one layer and head, full context | 8 KiB, 128 beats |
+| K for one layer and head, full context | 1 MiB, 16,384 beats |
+| K scales for one layer and head, full context | 16 KiB, 256 beats |
 | K and V added per token | 57,344 bytes |
 | Scales added per token | 896 bytes |
-| K and V, full context | 234,881,024 bytes (224 MiB) |
-| Scales, full context | 3,670,016 bytes (3.5 MiB) |
+| K and V, full context | 469,762,048 bytes (448 MiB) |
+| Scales, full context | 7,340,032 bytes (7 MiB) |
 
 | Context length | K, V and scales |
 | -------------- | --------------- |
@@ -163,6 +163,7 @@ Order: `[layer][KV head][position][element]`.
 | 1,024 | 56.9 MiB |
 | 2,048 | 113.8 MiB |
 | 4,096 | 227.5 MiB |
+| 8,192 | 455.0 MiB |
 
 ### AXI
 
@@ -187,7 +188,7 @@ where rows start.
 | SiLU(gate) | 6,144 × 16 | 98,304 |
 | Engine input (read 128 elements per cycle) | 6,144 × 8 | 49,152 |
 | Q vectors, all heads (read 128 elements per cycle) | 2,048 × 8 | 16,384 |
-| Attention scores, 2 query heads | 2 × 4,096 × 32 | 262,144 |
+| Attention scores, 2 query heads | 2 × 8,192 × 32 | 524,288 |
 | Weighted V accumulators, 2 query heads | 2 × 128 × 48 | 12,288 |
 | Group scales for one row | 192 × 8 | 1,536 |
 | Rotary cos and sin, current position | 128 × 16 | 2,048 |
@@ -195,9 +196,9 @@ where rows start.
 | Read FIFO | 512 × 512 | 262,144 |
 | Write FIFO | 512 × 512 | 262,144 |
 | Matrix exponents | 197 × 8 | 1,576 |
-| **Total** | | **3,660,840** (3.7 Mb) |
+| **Total** | | **3,922,984** (3.9 Mb) |
 
-The logits buffer is 66% of the total. Greedy decoding does not need it.
+The logits buffer is 62% of the total. Greedy decoding does not need it.
 
 ## 7. Compute units
 
@@ -235,18 +236,18 @@ Estimates for one 64-bit DDR3-1600 channel at 80% efficiency (10.24 GB/s) and a 
 | Work | Amount |
 | ---- | ------ |
 | Weight multiplications | 1,720,451,072 |
-| Q·K multiplications at 4,096 positions | 234,881,024 |
-| Weighted V multiplications at 4,096 positions | 234,881,024 |
+| Q·K multiplications at 8,192 positions | 469,762,048 |
+| Weighted V multiplications at 8,192 positions | 469,762,048 |
 | Weight beats | 14,281,088 |
-| K and V beats at 4,096 positions | 3,670,016 |
-| K and V scale beats at 4,096 positions | 57,344 |
+| K and V beats at 8,192 positions | 7,340,032 |
+| K and V scale beats at 8,192 positions | 114,688 |
 | Norm, rotary and embedding lookup beats | 7,765 |
 
 | Step | Time |
 | ---- | ---- |
 | Read layer weights | 73.1 ms |
 | Read output projection | 16.1 ms |
-| Read KV cache at 4,096 positions | 23.3 ms |
+| Read KV cache at 8,192 positions | 46.6 ms |
 | Vector unit, not overlapped (209,408 cycles) | 1.0 ms |
 | Sampling, two passes (303,872 cycles) | 1.5 ms |
 
@@ -256,6 +257,7 @@ Estimates for one 64-bit DDR3-1600 channel at 80% efficiency (10.24 GB/s) and a 
 | 1,024 | 98 ms | 10.2 |
 | 2,048 | 104 ms | 9.7 |
 | 4,096 | 115 ms | 8.7 |
+| 8,192 | 138 ms | 7.2 |
 
 ### Prompt processing
 
@@ -265,7 +267,13 @@ The output projection and sampling are skipped for all prompt tokens except the 
 | ------------- | ------------------- | ------------------------ |
 | 100 | 7 s | 4 s |
 | 1,000 | 77 s | 40 s |
-| 4,000 | 5.7 min | 3.1 min |
+| 4,000 | 5.7 min | 3.3 min |
+| 8,000 | 12.9 min | 8.0 min |
+
+### Thinking mode
+
+Thinking tokens cost the same as any others. Starting from a 200-token prompt, generating 4,000 tokens
+takes about 7 minutes.
 
 ### Clock
 
@@ -297,12 +305,12 @@ Phase 2 replaces them with synthesis results.
 | Softmax and sampler | 5,000 | 20 | 2 |
 | Wide vector buffers (LUT RAM) | 4,000 | 0 | 0 |
 | Hidden state, wide results, SiLU buffers | 500 | 0 | 14 |
-| Attention scores | 200 | 0 | 8 |
+| Attention scores | 200 | 0 | 16 |
 | Logits | 300 | 0 | 75 |
 | FIFOs, address generation, control | 15,000 | 0 | 16 |
-| **Total** | **59,000** | **218** | **119** |
+| **Total** | **59,000** | **218** | **127** |
 | Available | 1,221,600 | 2,160 | 1,292 |
-| Share | 5% | 10% | 9% |
+| Share | 5% | 10% | 10% |
 
 At this size the design should fit in one of the device's four dies, which avoids timing problems on
 paths between them.
