@@ -342,7 +342,6 @@ ffnProjector cycleCounter dramSlaveIn layerIdx validIn readyIn xHatWrite ffnCRdA
       , ITC.itcDownStreamReady = pure True
       , ITC.itcConsumeSignal   = w3ConsumeSignal
       }
-first
   w3OutputTxn = OTC.outputTransactionController cycleCounter headIdx
     OTC.OutputTransactionIn
       { OTC.otcAllDone       = w3AllDone
