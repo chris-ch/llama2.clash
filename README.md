@@ -3,11 +3,16 @@
 __WORK IN PROGRESS__
 
 > **Branch `qwen3-1.7b`:** this branch adapts the design to run **Qwen3-1.7B** with 4-bit weights,
-> INT8 activations and KV cache, and a 4K context. The RTL still implements Llama 2 for now. See the
+> INT8 activations and KV cache, and an 8K context. The RTL still implements Llama 2 for now. See the
 > [implementation plan](doc/qwen3-plan.md) and [size specification](doc/qwen3-sizes.md).
 
 <p align="center">
-  <img src="assets/llama_cute.jpg" width="300" height="300" alt="Cute Llama">
+  <a href="https://github.com/QwenLM/Qwen3"><img src="assets/logo_qwen3.png" width="400" alt="Qwen3 logo"></a>
+</p>
+
+<p align="center">
+  <sub>The Qwen3 logo belongs to the Qwen team and is used only to identify the model.
+  This project is not affiliated with or endorsed by the Qwen team.</sub>
 </p>
 
 A **Haskell/Clash** implementation of the **Llama 2** decoder, inspired by Andrej Karpathy’s minimalist pure C reference [llama2.c](https://github.com/karpathy/llama2.c).
