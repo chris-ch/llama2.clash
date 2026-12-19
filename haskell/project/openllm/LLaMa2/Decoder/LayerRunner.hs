@@ -1,5 +1,5 @@
 module LLaMa2.Decoder.LayerRunner (
-  activeLayerProcessor, LayerOutputs(..)
+  activeLayerProcessor, LayerOutputs(..), layerRunnerTop
 ) where
 
 import Clash.Prelude
@@ -47,3 +47,78 @@ activeLayerProcessor cycleCounter dramSlaveIn kvDramSlaves activeLayerIdx seqPos
     (singleAxiMaster, singleKvMasters, done, ready, bramRdData, ffnOut0Sig) =
       TransformerLayer.transformerLayer
         cycleCounter dramSlaveIn kvDramSlaves activeLayerIdx seqPos initWrPort inputValid extBramRdAddr
+
+-- | 'activeLayerProcessor' with its outputs as a tuple, so each gets a named port.
+activeLayerProcessorFlat :: forall dom.
+  ( HiddenClockResetEnable dom
+  , KnownNat (WordsPerFPVec HeadDimension)
+  )
+  => Signal dom (Unsigned 32)
+  -> Slave.AxiSlaveIn dom
+  -> Vec NumKeyValueHeads (Slave.AxiSlaveIn dom)
+  -> Signal dom (Index NumLayers)
+  -> Signal dom (Index SequenceLength)
+  -> Signal dom (Maybe (ActivationBramAddr, FixedPoint))
+  -> Signal dom Bool
+  -> Signal dom ActivationBramAddr
+  -> ( Master.AxiMasterOut dom
+     , Vec NumKeyValueHeads (Master.AxiMasterOut dom)
+     , Signal dom Bool        -- layerDone
+     , Signal dom Bool        -- readyOut
+     , Signal dom FixedPoint  -- bramRdDataOut
+     , Signal dom FixedPoint  -- ffnOut0
+     )
+activeLayerProcessorFlat cycleCounter dramSlaveIn kvDramSlaves layerIdx seqPos initWrPort inputValid extBramRdAddr =
+  ( axiMasterOut outputs, kvAxiMasterOuts outputs
+  , layerDone outputs, readyOut outputs
+  , bramRdDataOut outputs, ffnOut0 outputs )
+  where
+    outputs = activeLayerProcessor
+      cycleCounter dramSlaveIn kvDramSlaves layerIdx seqPos initWrPort inputValid extBramRdAddr
+
+-- | Standalone synthesis entry point, used by synth.sh in hierarchical mode.
+{-# ANN layerRunnerTop
+  (Synthesize
+    { t_name   = "layer_runner"
+    , t_inputs =
+        [ PortName "clk"
+        , PortName "rst"
+        , PortName "en"
+        , PortName "cycle_counter"
+        , PortProduct "weights_dram" []
+        , PortProduct "kv_dram"      []
+        , PortName "layer_idx"
+        , PortName "seq_pos"
+        , PortName "init_wr"
+        , PortName "input_valid"
+        , PortName "ext_bram_rd_addr"
+        ]
+    , t_output = PortProduct ""
+        [ PortProduct "weights_axi" []
+        , PortProduct "kv_axi"      []
+        , PortName "layer_done"
+        , PortName "ready"
+        , PortName "bram_rd_data"
+        , PortName "ffn_out0"
+        ]
+    }) #-}
+layerRunnerTop
+  :: Clock System
+  -> Reset System
+  -> Enable System
+  -> Signal System (Unsigned 32)
+  -> Slave.AxiSlaveIn System
+  -> Vec NumKeyValueHeads (Slave.AxiSlaveIn System)
+  -> Signal System (Index NumLayers)
+  -> Signal System (Index SequenceLength)
+  -> Signal System (Maybe (ActivationBramAddr, FixedPoint))
+  -> Signal System Bool
+  -> Signal System ActivationBramAddr
+  -> ( Master.AxiMasterOut System
+     , Vec NumKeyValueHeads (Master.AxiMasterOut System)
+     , Signal System Bool
+     , Signal System Bool
+     , Signal System FixedPoint
+     , Signal System FixedPoint
+     )
+layerRunnerTop = exposeClockResetEnable activeLayerProcessorFlat

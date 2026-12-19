@@ -140,4 +140,4 @@ echo "=== Verilog files generated ==="
 find "$OUT" -name "*.v" | sort
 echo ""
 echo "=== Clash log summary ==="
-grep -rE "took:|error:|warning:|Compiling|Killed" "$OUT"/*.log "$OUT"/**/*.log 2>/dev/null | tail -30
+grep -rE "took:|error:|warning:|Compiling|Killed" --include='*.log' "$OUT" | tail -30 || true
